@@ -8,7 +8,7 @@ import zipfile
 from pathlib import Path
 from typing import Dict
 
-from . import artifacts, debug_adb, ext4, fstab, sdat, updater, vendor_init
+from . import artifacts, debug_adb, ext4, fstab, sdat, sensors, updater, vendor_init
 from .common import BuildError, check_dependencies, human_size, log, run
 from .config import (
     DEBUG_ADB_CONFIGFS_RC,
@@ -96,6 +96,8 @@ def verify(images: Dict[str, Path]) -> None:
     if not ext4.debugfs_exists(system, rc_path):
         raise BuildError(f"{rc_path} was not created")
 
+    sensors.verify(vendor)
+
     for image in images.values():
         ext4.assert_clean(image)
 
@@ -128,6 +130,8 @@ def build(rom_zip: Path, workdir: Path, artifact_dir: Path, *, keep_work: bool) 
     log("patching vendor fstab and persist init scripts")
     fstab.patch_image(images["vendor"])
     vendor_init.patch_image(images["vendor"])
+    log("starting the sensor stack before the sensor HAL")
+    sensors.patch_image(images["vendor"])
     log("removing the LineageOS Updater")
     updater.remove(images)
     log("enabling early-boot ADB")

@@ -103,6 +103,24 @@ with `metadata_encryption=` and `keydirectory=` removed.
 The host's Find Device (`fdsd`), DRM and calibration data are never written or
 relabelled.
 
+### Sensor stack starts before the sensor HAL
+
+`init.rc` starts `class hal` before `class core`, so the sensor HAL can come up
+before the ADSP PD loader and the SSC daemon. When that happens the HAL gives up
+on the SSC registry and only exposes the non-SSC sensors (proximity and touch),
+so adaptive AOD and auto-brightness lose their ambient light inputs.
+
+`/vendor/etc/init/init.vendor.sensors.rc` gets both services started in its
+existing `on early-boot` action, right after `boot_slpi` is triggered:
+
+```
+start vendor.adsprpcd_sensorspd
+start vendor.sensors.qti
+```
+
+They then come up before `class_start hal`, and the later `class_start core`
+finds them already running.
+
 ### No LineageOS Updater
 
 The Updater app and all of its system_ext leftovers are deleted:
@@ -135,6 +153,7 @@ Before writing the zip the builder checks, and fails if any of these is false:
 - `/data` uses `fileencryption=ice` and no metadata encryption
 - persist is `ro` and not `check`/`formattable`
 - no persist writes remain in the vendor init scripts
+- the sensor PD loader and SSC daemon are started at `early-boot`
 - the Updater and its files are gone
 - the early-ADB properties and rc file are present
 - `e2fsck -fn` is clean on every image
