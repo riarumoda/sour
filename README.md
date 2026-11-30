@@ -103,13 +103,19 @@ with `metadata_encryption=` and `keydirectory=` removed.
 The host's Find Device (`fdsd`), DRM and calibration data are never written or
 relabelled.
 
-### Sensor stack starts early and skips the SSC diag delay
+### Sensor stack starts early and waits for the SSC registry
 
 `init.rc` starts `class hal` before `class core`, so the sensor HAL comes up
-before the SSC daemon. On top of that `sensors.qti` sleeps six seconds after
-`Diag_LSM_Init` before it connects to SSC, so the HAL always enumerates too
-early and only exposes the non-SSC sensors (proximity and touch). Adaptive AOD
-and auto-brightness then lose their ambient light input.
+before the SSC daemon. `sensors.qti` also sleeps six seconds after
+`Diag_LSM_Init` before it connects to SSC. The daemon is started in
+`on early-boot` with that sleep cut to one second so it can begin loading the
+persist registry as early as possible.
+
+Loading the registry still takes about 35 s. The HAL's `is_registry_up` loop
+only retries 80 times (about 27 s at boot), gives up just before the registry
+appears, and then skips `discover_sensors` entirely. Only the two non-SSC
+Xiaomi sensors (proximity and touch) remain, so adaptive AOD and
+auto-brightness lose their ambient light input.
 
 The vendor image is patched in three places:
 
@@ -122,15 +128,14 @@ start vendor.adsprpcd_sensorspd
 start vendor.sensors.qti
 ```
 
-`/vendor/bin/sensors.qti` has its fixed 6 s diag sleep cut to 1 s, so the daemon
-connects to SSC while the HAL is still inside its discovery window.
+`/vendor/bin/sensors.qti` has its fixed 6 s diag sleep cut to 1 s.
 
-`/vendor/lib64/sensors.ssc.so` has the registry discovery window widened from
-7 s to 15 s as a safety net; it still returns as soon as the registry is up.
+`/vendor/lib64/sensors.ssc.so` raises the `is_registry_up` retry budget from
+80 to 300 iterations (about 27 s to about 100 s), so the HAL keeps polling
+until the registry answers instead of giving up and skipping discovery.
 
 The HAL is never restarted. Restarting it while the framework holds a
-connection tears down the HIDL service and soft-reboots `system_server`, so the
-registry is now made ready before the HAL starts instead.
+connection tears down the HIDL service and soft-reboots `system_server`.
 
 ### No LineageOS Updater
 
@@ -165,7 +170,7 @@ Before writing the zip the builder checks, and fails if any of these is false:
 - persist is `ro` and not `check`/`formattable`
 - no persist writes remain in the vendor init scripts
 - the sensor PD loader and SSC daemon are started at `early-boot`
-- the SSC diag sleep is shortened and the discovery window widened
+- the SSC diag sleep is shortened and the registry retry budget is raised
 - no sensor HAL restart gate remains
 - the Updater and its files are gone
 - the early-ADB properties and rc file are present

@@ -1,10 +1,16 @@
-"""Start the SSC sensor stack before the HAL and remove its fixed init delay.
+"""Start the SSC sensor stack early and let the HAL wait for the registry.
 
 ``init.rc`` starts ``class hal`` before ``class core``, so the sensor HAL is up
-before the SSC daemon. The daemon then spends six seconds in diag init before
-it connects to SSC, which leaves almost none of the HAL's 7 s registry window.
-Starting the daemon in ``on early-boot`` and cutting the diag sleep puts the
-registry in place before the HAL gives up, without ever restarting the HAL.
+before the SSC daemon, and ``sensors.qti`` spends six seconds in diag init
+before it connects to SSC. The daemon is started in ``on early-boot`` with the
+diag sleep cut to one second so it can begin loading the persist registry as
+early as possible.
+
+Loading that registry still takes about 35 s. The HAL's ``is_registry_up``
+loop only retries 80 times (about 27 s at boot), gives up just before the
+registry appears, and then skips ``discover_sensors`` entirely, leaving only
+the two non-SSC Xiaomi sensors. Raise the retry budget so the HAL waits for
+the registry instead of being restarted later.
 """
 
 from __future__ import annotations
@@ -29,11 +35,13 @@ SSC_LIB = "/lib64/sensors.ssc.so"
 QTI_SLEEP_OLD_US = 6_000_000
 QTI_SLEEP_NEW_US = 1_000_000
 
-# get_discovery_timeout_ms() returns 7000 ms while the mandatory list db is
-# missing, which is the normal DSU case. Extend it as a safety net; discovery
-# still returns as soon as the registry appears.
-SSC_TIMEOUT_OLD_MS = 7_000
-SSC_TIMEOUT_NEW_MS = 15_000
+# The HAL polls the SSC registry for at most 80 iterations. At boot that is
+# about 27 s, while adsprpcd needs about 35 s to push the persist registry into
+# SSC, so the HAL gives up first and never runs discover_sensors. 300
+# iterations give it roughly 100 s, and it still returns as soon as the
+# registry answers.
+SSC_REGISTRY_RETRIES_OLD = 80
+SSC_REGISTRY_RETRIES_NEW = 300
 
 SECTION_WORDS = ("on ", "service ", "import ")
 
@@ -46,6 +54,10 @@ def _movk(register: int, immediate: int, shift: int = 0) -> int:
     return 0x72800000 | (shift << 21) | ((immediate & 0xFFFF) << 5) | register
 
 
+def _word(value: int) -> bytes:
+    return struct.pack("<I", value)
+
+
 def _sleep_pair(microseconds: int) -> bytes:
     return struct.pack(
         "<II",
@@ -54,25 +66,37 @@ def _sleep_pair(microseconds: int) -> bytes:
     )
 
 
-def _discovery_site(timeout_ms: int) -> bytes:
-    """The whole get_discovery_timeout_ms() body, used as a unique anchor."""
-    if timeout_ms > 0xFFFF:
-        raise BuildError(f"SSC discovery timeout {timeout_ms} ms does not fit movz")
-    return struct.pack(
-        "<IIIIII",
-        0x39423008,  # ldrb w8, [x0, #0x8c]
-        0x52807D09,  # mov  w9, #1000
-        0x7100011F,  # cmp  w8, #0
-        _movz(8, timeout_ms),  # mov  w8, #timeout
-        0x1A890100,  # csel w0, w8, w9, eq
-        0xD65F03C0,  # ret
-    )
-
-
 QTI_SLEEP_OLD = _sleep_pair(QTI_SLEEP_OLD_US)
 QTI_SLEEP_NEW = _sleep_pair(QTI_SLEEP_NEW_US)
-SSC_TIMEOUT_OLD = _discovery_site(SSC_TIMEOUT_OLD_MS)
-SSC_TIMEOUT_NEW = _discovery_site(SSC_TIMEOUT_NEW_MS)
+
+# Three places encode the retry budget: the loop counter and the two copies
+# used by the success/failure log messages. The anchors include the
+# neighbouring instructions because the bare ``mov`` is not unique.
+SSC_REGISTRY_SITES = (
+    (
+        _word(_movz(20, SSC_REGISTRY_RETRIES_OLD)) + _word(0x913FA318),
+        _word(_movz(20, SSC_REGISTRY_RETRIES_NEW)) + _word(0x913FA318),
+        "registry retry budget",
+    ),
+    (
+        _word(0x54000F86)
+        + _word(_movz(9, SSC_REGISTRY_RETRIES_OLD))
+        + _word(0x6B140134),
+        _word(0x54000F86)
+        + _word(_movz(9, SSC_REGISTRY_RETRIES_NEW))
+        + _word(0x6B140134),
+        "registry retry log (A)",
+    ),
+    (
+        _word(0x54000B26)
+        + _word(_movz(9, SSC_REGISTRY_RETRIES_OLD))
+        + _word(0x6B140134),
+        _word(0x54000B26)
+        + _word(_movz(9, SSC_REGISTRY_RETRIES_NEW))
+        + _word(0x6B140134),
+        "registry retry log (B)",
+    ),
+)
 
 
 def _is_section(line: str) -> bool:
@@ -170,13 +194,14 @@ def patch_image(vendor: Path) -> None:
         QTI_SLEEP_NEW,
         f"diag sleep {QTI_SLEEP_OLD_US // 1_000_000}s -> {QTI_SLEEP_NEW_US // 1_000_000}s",
     )
-    _patch_site(
-        vendor,
-        SSC_LIB,
-        SSC_TIMEOUT_OLD,
-        SSC_TIMEOUT_NEW,
-        f"discovery window {SSC_TIMEOUT_OLD_MS}ms -> {SSC_TIMEOUT_NEW_MS}ms",
-    )
+    for old, new, label in SSC_REGISTRY_SITES:
+        _patch_site(
+            vendor,
+            SSC_LIB,
+            old,
+            new,
+            f"{label} {SSC_REGISTRY_RETRIES_OLD} -> {SSC_REGISTRY_RETRIES_NEW}",
+        )
 
 
 def verify(vendor: Path) -> None:
@@ -194,5 +219,6 @@ def verify(vendor: Path) -> None:
         raise BuildError(f"vendor:{QTI_BIN}: diag sleep is not patched")
 
     ssc = ext4.read_file(vendor, SSC_LIB)
-    if ssc.count(SSC_TIMEOUT_OLD) != 0 or ssc.count(SSC_TIMEOUT_NEW) != 1:
-        raise BuildError(f"vendor:{SSC_LIB}: discovery window is not patched")
+    for old, new, label in SSC_REGISTRY_SITES:
+        if ssc.count(old) != 0 or ssc.count(new) != 1:
+            raise BuildError(f"vendor:{SSC_LIB}: {label} is not patched")
