@@ -30,8 +30,8 @@ QTI_BIN = "/bin/sensors.qti"
 SSC_LIB = "/lib64/sensors.ssc.so"
 
 # sensors.qti sleeps 6 s after Diag_LSM_Init succeeds, before it connects to
-# SSC. 1 s is enough for diag and keeps the whole registry read inside the
-# HAL's discovery window.
+# SSC. 1 s is enough for diag and lets the persist registry load as early as
+# possible.
 QTI_SLEEP_OLD_US = 6_000_000
 QTI_SLEEP_NEW_US = 1_000_000
 
