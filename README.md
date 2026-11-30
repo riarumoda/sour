@@ -103,23 +103,30 @@ with `metadata_encryption=` and `keydirectory=` removed.
 The host's Find Device (`fdsd`), DRM and calibration data are never written or
 relabelled.
 
-### Sensor stack starts before the sensor HAL
+### Sensor stack starts early, the sensor HAL restarts once SSC is up
 
-`init.rc` starts `class hal` before `class core`, so the sensor HAL can come up
-before the ADSP PD loader and the SSC daemon. When that happens the HAL gives up
-on the SSC registry and only exposes the non-SSC sensors (proximity and touch),
-so adaptive AOD and auto-brightness lose their ambient light inputs.
+`init.rc` starts `class hal` before `class core`, so the sensor HAL comes up
+before the ADSP PD loader and the SSC daemon. On top of that `sensors.qti`
+spends about six seconds in its diag init before the SSC registry can serve a
+sensor list, so the HAL always enumerates too early and only exposes the
+non-SSC sensors (proximity and touch). Adaptive AOD and auto-brightness then
+lose their ambient light input.
 
-`/vendor/etc/init/init.vendor.sensors.rc` gets both services started in its
-existing `on early-boot` action, right after `boot_slpi` is triggered:
+`/vendor/etc/init/init.vendor.sensors.rc` gets the PD loader, the SSC daemon
+and a oneshot gate started in its existing `on early-boot` action, right after
+`boot_slpi` is triggered:
 
 ```
 start vendor.adsprpcd_sensorspd
 start vendor.sensors.qti
+start vendor.sensors-hal-gate
 ```
 
-They then come up before `class_start hal`, and the later `class_start core`
-finds them already running.
+The gate is a `sleep 8` service. When it exits, an
+`on property:init.svc.vendor.sensors-hal-gate=stopped` action restarts
+`vendor.sensors-hal-1-0`, which is now well after the registry is ready. The
+framework re-enumerates the sensor list on the HAL death and re-registers the
+ambient light, AOD and orientation listeners.
 
 ### No LineageOS Updater
 
@@ -153,7 +160,8 @@ Before writing the zip the builder checks, and fails if any of these is false:
 - `/data` uses `fileencryption=ice` and no metadata encryption
 - persist is `ro` and not `check`/`formattable`
 - no persist writes remain in the vendor init scripts
-- the sensor PD loader and SSC daemon are started at `early-boot`
+- the sensor PD loader, SSC daemon and gate are started at `early-boot`
+- the gate restarts the sensor HAL after the SSC registry is ready
 - the Updater and its files are gone
 - the early-ADB properties and rc file are present
 - `e2fsck -fn` is clean on every image
